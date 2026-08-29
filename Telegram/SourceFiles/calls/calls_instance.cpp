@@ -962,20 +962,8 @@ void Instance::requestPermissionsOrFail(Fn<void()> onSuccess, bool video) {
 
 void Instance::requestPermissionOrFail(Platform::PermissionType type, Fn<void()> onSuccess) {
 	using Status = Platform::PermissionStatus;
-	const auto status = Platform::GetPermissionStatus(type);
-	if (status == Status::Granted) {
-		onSuccess();
-	} else if (status == Status::CanRequest) {
-		Platform::RequestPermission(type, crl::guard(this, [=](Status status) {
-			if (status == Status::Granted) {
-				crl::on_main(onSuccess);
-			} else {
-				if (_currentCall) {
-					_currentCall->hangup();
-				}
-			}
-		}));
-	} else {
+
+	const auto fail = crl::guard(this, [=] {
 		if (inCall()) {
 			_currentCall->hangup();
 		}
@@ -990,6 +978,21 @@ void Instance::requestPermissionOrFail(Platform::PermissionType type, Fn<void()>
 			}),
 			.confirmText = tr::lng_menu_settings(),
 		}));
+	});
+
+	const auto status = Platform::GetPermissionStatus(type);
+	if (status == Status::Granted) {
+		onSuccess();
+	} else if (status == Status::CanRequest) {
+		Platform::RequestPermission(type, crl::guard(this, [=](Status status) {
+			if (status == Status::Granted) {
+				crl::on_main(onSuccess);
+			} else {
+				crl::on_main(fail);
+			}
+		}));
+	} else {
+		fail();
 	}
 }
 

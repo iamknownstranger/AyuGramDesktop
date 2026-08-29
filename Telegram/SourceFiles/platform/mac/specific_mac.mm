@@ -161,6 +161,54 @@ void WriteCrashDumpDetails() {
 #endif // TDESKTOP_DISABLE_CRASH_REPORTS
 }
 
+namespace {
+
+using PermissionCallback = Fn<void(PermissionStatus)>;
+
+struct PermissionRequests {
+	QMutex mutex;
+	std::vector<PermissionCallback> microphone;
+	std::vector<PermissionCallback> camera;
+
+	[[nodiscard]] std::vector<PermissionCallback> &list(PermissionType type) {
+		return (type == PermissionType::Microphone) ? microphone : camera;
+	}
+};
+
+[[nodiscard]] PermissionRequests &PendingPermissionRequests() {
+	static auto result = PermissionRequests();
+	return result;
+}
+
+// Returns true if the system should be asked, false if another request
+// of the same type is already waiting for the user to answer it.
+[[nodiscard]] bool AddPendingPermissionRequest(
+		PermissionType type,
+		PermissionCallback callback) {
+	auto &requests = PendingPermissionRequests();
+	QMutexLocker lock(&requests.mutex);
+	auto &list = requests.list(type);
+	const auto first = list.empty();
+	list.push_back(std::move(callback));
+	return first;
+}
+
+void FinishPendingPermissionRequests(
+		PermissionType type,
+		PermissionStatus status) {
+	auto &requests = PendingPermissionRequests();
+	auto callbacks = std::vector<PermissionCallback>();
+	{
+		QMutexLocker lock(&requests.mutex);
+		callbacks = base::take(requests.list(type));
+	}
+	for (const auto &callback : callbacks) {
+		callback(status);
+	}
+}
+
+} // namespace
+
 // I do check for availability, just not in the exact way clang is content with
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability"
@@ -190,18 +238,37 @@ PermissionStatus GetPermissionStatus(PermissionType type) {
 void RequestPermission(PermissionType type, Fn<void(PermissionStatus)> resultCallback) {
 	switch (type) {
 	case PermissionType::Microphone:
-	case PermissionType::Camera:
+	case PermissionType::Camera: {
+		if (![AVCaptureDevice respondsToSelector: @selector(requestAccessForMediaType:completionHandler:)]) { // Available starting with 10.14
+			break;
+		}
+		// The system shows a separate prompt for every request that is made
+		// while the authorization status is still not determined, so an
+		// already known status is reported without asking the system and
+		// requests made while another one is waiting for the user just join
+		// it instead of showing one more prompt.
+		const auto known = GetPermissionStatus(type);
+		if (known != PermissionStatus::CanRequest) {
+			resultCallback(known);
+			return;
+		} else if (!AddPendingPermissionRequest(
+				type,
+				std::move(resultCallback))) {
+			return;
+		}
 		const auto nativeType = (type == PermissionType::Microphone)
 			? AVMediaTypeAudio
 			: AVMediaTypeVideo;
-		if ([AVCaptureDevice respondsToSelector: @selector(requestAccessForMediaType:completionHandler:)]) { // Available starting with 10.14
-			[AVCaptureDevice requestAccessForMediaType:nativeType completionHandler:^(BOOL granted) {
-				crl::on_main([=] {
-					resultCallback(granted ? PermissionStatus::Granted : PermissionStatus::Denied);
-				});
-			}];
-		}
-		break;
+		[AVCaptureDevice requestAccessForMediaType:nativeType completionHandler:^(BOOL granted) {
+			const auto status = granted
+				? PermissionStatus::Granted
+				: PermissionStatus::Denied;
+			crl::on_main([=] {
+				FinishPendingPermissionRequests(type, status);
+			});
+		}];
+		return;
+	}
 	}
 	resultCallback(PermissionStatus::Granted);
 }
